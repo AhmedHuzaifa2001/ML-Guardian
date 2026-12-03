@@ -5,6 +5,13 @@ fastapi
 uvicorn[standard]
 python-multipart
 
+# --- ML libraries ---
+
+pandas 
+numpy 
+scipy 
+scikit-learn
+
 # --- Database ---
 sqlalchemy
 psycopg2-binary
