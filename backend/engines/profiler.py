@@ -1,6 +1,7 @@
 import re
 import pandas as pd
 import numpy as np
+from sklearn.utils.multiclass import type_of_target
 
 
 class DatasetProfiler:
@@ -16,6 +17,9 @@ class DatasetProfiler:
         if not df.columns.is_unique:
             raise ValueError("Duplicate column names detected")
 
+        if not all(isinstance(col, str) for col in df.columns):
+            raise ValueError("Column names must be strings")
+
         self.df = df
 
     @staticmethod
@@ -30,6 +34,11 @@ class DatasetProfiler:
             return None
 
         return round(float(value), decimals)
+
+    @staticmethod
+    def _clean_series(series: pd.Series) -> pd.Series:
+        """Exclude missing and actual infinite values without changing rows in the source."""
+        return series[~series.isin([np.inf, -np.inf])].dropna()
 
     def get_dataset_overview(self) -> dict:
 
@@ -93,11 +102,9 @@ class DatasetProfiler:
             )
 
             # Remove missing and infinite values
-            # excluding invalid observations from statistical calculations, 
+            # excluding invalid observations from statistical calculations,
             # not deleting records from the dataset.
-            clean_series = series.replace(
-                [np.inf, -np.inf], np.nan
-            ).dropna()
+            clean_series = self._clean_series(series)
 
             if clean_series.empty:
 
@@ -166,7 +173,7 @@ class DatasetProfiler:
         return numeric_profiles
 
 
-    
+
     def get_categorical_profiles(
         self,
         rare_threshold: float = 0.05
@@ -187,7 +194,7 @@ class DatasetProfiler:
         for col, series in categorical_df.items():
 
             # Exclude missing values temporarily
-            clean_series = series.dropna()
+            clean_series = self._clean_series(series)
 
             # Handle entirely missing columns
             if clean_series.empty:
@@ -264,7 +271,7 @@ class DatasetProfiler:
 
         return categorical_profiles
 
-    
+
     def detect_outliers(self, multiplier: float = 1.5) -> dict:
 
         """Detect potential numerical outliers using the IQR method."""
@@ -283,9 +290,7 @@ class DatasetProfiler:
         for col, series in numeric_df.items():
 
             # Temporarily exclude missing and infinite values
-            clean_series = series.replace(
-                [np.inf, -np.inf], np.nan
-            ).dropna()
+            clean_series = self._clean_series(series)
 
             valid_count = len(clean_series)
 
@@ -367,7 +372,7 @@ class DatasetProfiler:
         return outlier_profiles
 
 
-    
+
     def detect_semantic_types(
         self,
         identifier_threshold: float = 0.95,
@@ -415,18 +420,11 @@ class DatasetProfiler:
                 pd.api.types.is_numeric_dtype(series)
                 and not pd.api.types.is_bool_dtype(series)
                 and not pd.api.types.is_complex_dtype(series)
+                and not pd.api.types.is_timedelta64_dtype(series)
             )
 
             # Temporarily exclude invalid observations
-            if is_numeric:
-
-                clean_series = series.replace(
-                    [np.inf, -np.inf], np.nan
-                ).dropna()
-
-            else:
-
-                clean_series = series.dropna()
+            clean_series = self._clean_series(series)
 
             valid_count = len(clean_series)
 
@@ -468,6 +466,8 @@ class DatasetProfiler:
                     cardinality_ratio
                 ),
                 "potential_identifier": False,
+                "sequential_values": False,
+                "requires_review": False,
                 "identifier_name_match": identifier_name_match,
                 "average_text_length": None,
                 "datetime_parse_ratio": None,
@@ -506,17 +506,12 @@ class DatasetProfiler:
 
                 profile["semantic_type"] = "identifier"
                 profile["potential_identifier"] = True
+                profile["requires_review"] = True
 
                 profile["reason"] = (
                     "Identifier-like column name "
                     "with high uniqueness"
                 )
-
-            # 6. Binary feature
-            elif unique_count == 2:
-
-                profile["semantic_type"] = "binary"
-                profile["reason"] = "Exactly two unique values"
 
             # 7. Numerical columns
             elif is_numeric:
@@ -527,28 +522,23 @@ class DatasetProfiler:
                     (clean_series % 1 == 0).all()
                 )
 
-                # Detect potential sequential numerical IDs
-                sorted_values = clean_series.sort_values()
+                # Sequential values are evidence, not proof of an identifier.
+                is_sequential = False
+                if (integer_like and valid_count >= 10
+                        and cardinality_ratio >= identifier_threshold):
+                    differences = clean_series.sort_values().diff().dropna()
+                    is_sequential = bool(not differences.empty and (differences == 1).all())
 
-                differences = sorted_values.diff().dropna()
+                profile["sequential_values"] = is_sequential
 
-                is_sequential = bool(
-                    integer_like
-                    and valid_count >= 10
-                    and cardinality_ratio >= identifier_threshold
-                    and not differences.empty
-                    and (differences == 1).all()
-                )
-
-                if is_sequential:
-
-                    profile["semantic_type"] = "identifier"
-
+                if unique_count == 2:
+                    profile["semantic_type"] = "binary"
+                    profile["reason"] = "Exactly two unique numerical values"
+                elif is_sequential:
+                    profile["semantic_type"] = "numerical"
                     profile["potential_identifier"] = True
-
-                    profile["reason"] = (
-                        "Highly unique sequential integer values"
-                    )
+                    profile["requires_review"] = True
+                    profile["reason"] = "Sequential integer values; possible identifier requiring review"
 
                 elif (
                     integer_like
@@ -637,6 +627,10 @@ class DatasetProfiler:
                         "High average string length"
                     )
 
+                elif unique_count == 2:
+                    profile["semantic_type"] = "binary"
+                    profile["reason"] = "Exactly two unique categorical values"
+
                 # Potential identifier stored as text
                 elif (
                     valid_count >= 10
@@ -646,6 +640,7 @@ class DatasetProfiler:
                     profile["semantic_type"] = "high_cardinality_categorical"
 
                     profile["potential_identifier"] = True
+                    profile["requires_review"] = True
 
                     profile["reason"] = (
                         "Highly unique string values; "
@@ -685,7 +680,9 @@ class DatasetProfiler:
         target_col: str,
         problem_type: str = "auto",
         categorical_threshold: int = 20,
-        imbalance_threshold: float = 3.0
+        imbalance_threshold: float = 3.0,
+        max_classes: int = 100,
+        max_class_distribution: int = 50
     ) -> dict:
 
         """Generate target-specific statistics for supervised ML."""
@@ -721,6 +718,9 @@ class DatasetProfiler:
                 "imbalance_threshold must be finite and greater than 1"
             )
 
+        if max_classes < 2 or max_class_distribution < 1:
+            raise ValueError("Invalid class limits")
+
         # -----------------------------------------
         # 2. Extract the target column
         # -----------------------------------------
@@ -737,27 +737,15 @@ class DatasetProfiler:
             pd.api.types.is_numeric_dtype(series)
             and not pd.api.types.is_bool_dtype(series)
             and not pd.api.types.is_complex_dtype(series)
+            and not pd.api.types.is_timedelta64_dtype(series)
         )
 
         # -----------------------------------------
         # 3. Handle missing and infinite values
         # -----------------------------------------
 
-        infinite_count = 0
-
-        if is_numeric:
-
-            infinite_count = int(
-                series.isin([np.inf, -np.inf]).sum()
-            )
-
-            clean_series = series.replace(
-                [np.inf, -np.inf], np.nan
-            ).dropna()
-
-        else:
-
-            clean_series = series.dropna()
+        infinite_count = int(series.isin([np.inf, -np.inf]).sum())
+        clean_series = self._clean_series(series)
 
         valid_count = len(clean_series)
 
@@ -895,12 +883,32 @@ class DatasetProfiler:
 
         if detected_problem == "classification":
 
+            # Normalize extension dtypes for sklearn without changing labels.
+            try:
+                labels = clean_series.to_numpy(dtype=float) if is_numeric else clean_series.to_numpy()
+                if pd.api.types.is_bool_dtype(series):
+                    labels = clean_series.to_numpy(dtype=bool)
+                target_type = type_of_target(labels)
+            except (ValueError, TypeError):
+                target_type = "unknown"
+
+            if target_type not in {"binary", "multiclass"}:
+                profile["status"] = "invalid_target_type"
+                profile["reason"] = f"Target type '{target_type}' is not supported for classification"
+                profile["requires_review"] = True
+                return profile
+
             value_counts = clean_series.value_counts()
 
             # Exclude unused categorical levels
             value_counts = value_counts[value_counts > 0]
 
             class_count = len(value_counts)
+            high_cardinality_target = class_count > max_classes
+            if high_cardinality_target:
+                profile["requires_review"] = True
+                profile["reason"] = "Large number of target classes; verify classification objective"
+
 
             majority_count = int(value_counts.max())
 
@@ -939,7 +947,7 @@ class DatasetProfiler:
             class_distribution = []
 
             for index, count in enumerate(
-                value_counts.tolist(), start=1
+                value_counts.head(max_class_distribution).tolist(), start=1
             ):
 
                 class_distribution.append({
@@ -953,6 +961,11 @@ class DatasetProfiler:
             profile["classification_profile"] = {
                 "class_count": int(class_count),
                 "class_distribution": class_distribution,
+                "high_cardinality_target": high_cardinality_target,
+                "distribution_truncated": class_count > max_class_distribution,
+                "reported_class_count": len(class_distribution),
+                "omitted_class_count": class_count - len(class_distribution),
+                "omitted_observation_count": int(value_counts.iloc[max_class_distribution:].sum()),
                 "majority_class_count": majority_count,
                 "minority_class_count": minority_count,
                 "majority_class_pct": self._safe_float(
@@ -1020,7 +1033,7 @@ class DatasetProfiler:
         return profile
 
 
-    
+
     def get_correlations(
         self,
         target_col: str = None,
@@ -1029,7 +1042,8 @@ class DatasetProfiler:
         leakage_threshold: float = 0.98,
         min_periods: int = 10,
         max_pairs: int = 50,
-        max_numeric_columns: int = 200
+        max_numeric_columns: int = 200,
+        problem_type: str = "auto"
     ) -> dict:
 
         """Analyze numerical feature and target correlations."""
@@ -1079,10 +1093,22 @@ class DatasetProfiler:
             exclude=["complex", "timedelta"]
         )
 
+        if target_col is not None and pd.api.types.is_bool_dtype(self.df[target_col]):
+            numeric_df = numeric_df.copy()
+            numeric_df[target_col] = self.df[target_col].astype("float64")
+
         # Replace infinite values temporarily
         numeric_df = numeric_df.replace(
             [np.inf, -np.inf], np.nan
         )
+
+        # Nominal multiclass labels do not have a meaningful numeric order.
+        target_is_multiclass = False
+        if target_col is not None:
+            target_info = self.get_target_profile(target_col, problem_type=problem_type)
+            target_is_multiclass = target_info["problem_type"] == "multiclass_classification"
+            if target_is_multiclass:
+                numeric_df = numeric_df.drop(columns=[target_col], errors="ignore")
 
         original_numeric_count = numeric_df.shape[1]
 
@@ -1262,7 +1288,9 @@ class DatasetProfiler:
 
         if target_col is not None:
 
-            if target_col not in correlation_matrix.columns:
+            if target_is_multiclass:
+                profile["target_correlation_status"] = "multiclass_target_not_supported"
+            elif target_col not in correlation_matrix.columns:
 
                 profile["target_correlation_status"] = (
                     "target_not_eligible_for_numeric_correlation"
@@ -1385,7 +1413,7 @@ class DatasetProfiler:
             "semantic_profiles": self.detect_semantic_types(),
 
             "correlation_profiles": self.get_correlations(
-                target_col=target_col
+                target_col=target_col, problem_type=problem_type
             ),
 
             "target_profile": None

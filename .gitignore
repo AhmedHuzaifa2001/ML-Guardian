@@ -50,3 +50,8 @@ htmlcov/
 
 # langgraph
 .langgraph_api/
+
+
+# system_design
+system_design.docx
+test.ipynb
