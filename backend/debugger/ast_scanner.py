@@ -1,10 +1,11 @@
 import ast
 from .base import BaseRule, DiagnosticFinding
-from .rules import PreSplitLeakageRule, MissingRandomStateRule
+from .rules import PreSplitLeakageRule, MissingRandomStateRule , FitOnTestSetRule
 
 DEFAULT_RULES: list[BaseRule] = [
     PreSplitLeakageRule(),
     MissingRandomStateRule(),
+    FitOnTestSetRule(),
 ]
 
 
