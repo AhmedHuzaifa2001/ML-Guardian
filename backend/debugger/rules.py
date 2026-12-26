@@ -10,6 +10,17 @@ def get_call_name(node: ast.Call) -> str:
         return node.func.attr
     return ""
 
+FIT_METHODS = {"fit", "fit_transform", "fit_resample"}
+
+
+def is_test_var(name: str) -> bool:
+    """Return True for common test/validation dataset variable names."""
+    lower = name.lower()
+    return (
+        lower in {"test", "val", "valid", "validation"}
+        or lower.endswith(("_test", "_val", "_valid"))
+        or lower.startswith(("test_", "val_", "valid_"))
+    )
 
 # ---------- Rule 1 (your working code, now a plug-in) ----------
 
@@ -22,7 +33,7 @@ class _LeakageVisitor(ast.NodeVisitor):
         call_name = get_call_name(node)
         if call_name == "train_test_split" and self.split_line is None:
             self.split_line = node.lineno
-        if call_name in ("fit", "fit_transform"):
+        if call_name in FIT_METHODS:
             self.fit_calls.append((node.lineno, call_name))
         self.generic_visit(node)
 
@@ -99,4 +110,55 @@ class MissingRandomStateRule(BaseRule):
                                         )
             )
 
+        return findings
+
+
+# ---------- Rule 3: Fitting on test/validation data ----------
+
+class _FitOnTestVisitor(ast.NodeVisitor):
+    def __init__(self) -> None:
+        self.test_fits: list[tuple[int, str, str]] = []
+
+    def visit_Call(self, node: ast.Call) -> None:
+        call_name = get_call_name(node)
+
+        # TODO 2a:
+        # If call_name is in FIT_METHODS AND node.args is not empty:
+        #   first_arg = node.args[0]
+        #   If isinstance(first_arg, ast.Name) AND is_test_var(first_arg.id):
+        #     append (node.lineno, call_name, first_arg.id) to self.test_fits
+        # Don't forget self.generic_visit(node)!
+        if call_name in FIT_METHODS and node.args:
+            first_arg = node.args[0]
+            if isinstance(first_arg, ast.Name) and is_test_var(first_arg.id):
+                self.test_fits.append((node.lineno, call_name, first_arg.id))
+
+        self.generic_visit(node)
+
+
+class FitOnTestSetRule(BaseRule):
+    def check(self, tree: ast.AST) -> list[DiagnosticFinding]:
+        visitor = _FitOnTestVisitor()
+        visitor.visit(tree)
+
+        findings: list[DiagnosticFinding] = []
+        # TODO 2b:
+        # Loop over (line, method_name, var_name) in visitor.test_fits
+        # and append a DiagnosticFinding:
+        #   rule_id="DATA_LEAKAGE_TEST_FIT"
+        #   severity="high"
+        #   line=line
+        #   message=f"'{method_name}()' called on '{var_name}' on line {line}, leaking test data."
+        #   suggestion="Fit transformers/models on training data only; call '.transform()' or '.predict()' on test data."
+
+        for line, method_name, var_name in visitor.test_fits:
+            findings.append(
+                DiagnosticFinding(
+                    rule_id="DATA_LEAKAGE_TEST_FIT",
+                    severity="high",
+                    line=line,
+                    message=f"'{method_name}()' called on '{var_name}' on line {line}, leaking test data.",
+                    suggestion="Fit transformers/models on training data only; call '.transform()' or '.predict()' on test data"
+                )
+            )
         return findings

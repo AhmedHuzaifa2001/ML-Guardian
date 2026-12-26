@@ -34,10 +34,12 @@ app.add_middleware(
 
 from auth.router import router as auth_router
 from routers.chat import router as chat_router
+from routers.debugger import router as debugger_router
 
 # Include the routers
 app.include_router(auth_router)
 app.include_router(chat_router)
+app.include_router(debugger_router)
 
 @app.get("/")
 def read_root():
